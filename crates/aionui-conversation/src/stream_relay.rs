@@ -298,6 +298,7 @@ impl StreamRelay {
         let mut text_segments: Vec<PersistedTextSegment> = Vec::new();
         let mut active_text: Option<TextSegmentState> = None;
         let mut active_thinking: Option<ThinkingSegmentState> = None;
+        let mut thinking_anchor_ms = started_at;
         let mut used_primary_segment_msg_id = false;
         let mut first_agent_event_logged = false;
         let mut first_visible_output_logged = false;
@@ -377,9 +378,11 @@ impl StreamRelay {
                             // close the current text/thinking segment so the next batch of
                             // text starts a fresh bubble, but do NOT terminate the relay and
                             // do NOT forward this event to the WebSocket.
-                            self.complete_active_thinking(&mut active_thinking).await;
+                            self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                .await;
                             self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
                                 .await;
+                            thinking_anchor_ms = now_ms();
                         }
                         AgentStreamEvent::AcpDialectSignal(_) => {
                             // Internal-only turn/near-window signal (see
@@ -398,7 +401,8 @@ impl StreamRelay {
                         }
                         AgentStreamEvent::Thinking(data) => {
                             if data.status.as_deref() == Some("done") {
-                                self.complete_active_thinking(&mut active_thinking).await;
+                                self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                    .await;
                                 continue;
                             }
 
@@ -449,7 +453,8 @@ impl StreamRelay {
                             self.forward_to_websocket_with_msg_id(&segment.id, &event);
                         }
                         AgentStreamEvent::Text(data) => {
-                            self.complete_active_thinking(&mut active_thinking).await;
+                            self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                .await;
                             if !first_visible_output_logged && !data.content.is_empty() {
                                 first_visible_output_logged = true;
                                 info!(
@@ -538,7 +543,8 @@ impl StreamRelay {
                             if deleting {
                                 debug!("Skipping terminal DB finalization because conversation is deleting");
                             } else {
-                                self.complete_active_thinking(&mut active_thinking).await;
+                                self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                    .await;
                                 self.close_active_text_segment(
                                     &mut active_text,
                                     &mut text_segments,
@@ -576,27 +582,33 @@ impl StreamRelay {
                         }
                         AgentStreamEvent::ToolCall(data) => {
                             attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
+                            self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                .await;
                             self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_tool_call(data).await;
+                            thinking_anchor_ms = now_ms();
                         }
                         AgentStreamEvent::AcpToolCall(data) => {
                             attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
+                            self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                .await;
                             self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_acp_tool_call(data).await;
+                            thinking_anchor_ms = now_ms();
                         }
                         AgentStreamEvent::ToolGroup(entries) => {
                             attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
+                            self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                                .await;
                             self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
                                 .await;
                             self.forward_to_websocket(&event);
                             self.adapter.persist_tool_group(entries).await;
+                            thinking_anchor_ms = now_ms();
                         }
                         AgentStreamEvent::WorkflowProgress(data) if data.settle_only => {
                             // Update-only settle for a card this pump never
@@ -743,7 +755,8 @@ impl StreamRelay {
                     if deleting {
                         debug!("Skipping channel-closed DB finalization because conversation is deleting");
                     } else {
-                        self.complete_active_thinking(&mut active_thinking).await;
+                        self.complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+                            .await;
                         self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
                             .await;
                     }
@@ -920,11 +933,25 @@ impl StreamRelay {
     }
 
     #[tracing::instrument(skip_all)]
-    async fn complete_active_thinking(&self, active_thinking: &mut Option<ThinkingSegmentState>) {
+    async fn complete_active_thinking(
+        &self,
+        active_thinking: &mut Option<ThinkingSegmentState>,
+        thinking_anchor_ms: &mut i64,
+    ) {
         let Some(segment) = active_thinking.take() else {
             return;
         };
-        let duration_ms = (now_ms() - segment.started_at).max(0);
+        let now = now_ms();
+        let raw_duration_ms = (now - segment.started_at).max(0);
+        // When an upstream backend (such as dsh-acp) delivers a reasoning block in a
+        // single burst right before the answer, the delta between the first chunk and
+        // closing is near 0ms even though thinking took seconds from turn/step start.
+        let duration_ms = if raw_duration_ms < 500 {
+            (now - *thinking_anchor_ms).max(raw_duration_ms)
+        } else {
+            raw_duration_ms
+        };
+        *thinking_anchor_ms = now;
         self.send_thinking_done(&segment.id, duration_ms as u64);
         self.adapter.persist_thinking_segment(segment, duration_ms as u64).await;
     }
@@ -3029,14 +3056,52 @@ mod tests {
             buffer: "working".into(),
             started_at: now_ms(),
         });
+        let mut thinking_anchor_ms = now_ms();
 
-        relay.complete_active_thinking(&mut active_thinking).await;
+        relay
+            .complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+            .await;
 
         assert!(active_thinking.is_none());
         assert!(
             repo.take_inserts().is_empty(),
             "failed thinking writes must not be recorded as persisted messages"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_active_thinking_uses_anchor_when_burst_completes_under_500ms() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let mut rx = bus.subscribe();
+        let relay = StreamRelay::new(
+            "conv-burst".into(),
+            "assistant-msg".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus,
+        );
+        let now = now_ms();
+        let mut thinking_anchor_ms = now - 4_200;
+        let mut active_thinking = Some(ThinkingSegmentState {
+            id: "thinking-burst".into(),
+            buffer: "reasoning burst".into(),
+            started_at: now,
+        });
+
+        relay
+            .complete_active_thinking(&mut active_thinking, &mut thinking_anchor_ms)
+            .await;
+
+        assert!(active_thinking.is_none());
+        let msg = rx.try_recv().expect("thinking done websocket frame emitted");
+        let duration = msg.data["data"]["duration"].as_u64().expect("duration present");
+        assert!(duration >= 4_000, "expected >= 4000ms from anchor, got {duration}");
+        let inserts = repo.take_inserts();
+        assert_eq!(inserts.len(), 1);
+        let persisted_content: serde_json::Value = serde_json::from_str(&inserts[0].content).unwrap();
+        assert!(persisted_content["duration_ms"].as_u64().unwrap() >= 4_000);
     }
 
     // ── Helpers ──────────────────────────────────────────────────
