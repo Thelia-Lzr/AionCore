@@ -791,7 +791,7 @@ pub struct CodexSessionBackend {
     session_id: String,
     capabilities: Capabilities,
     /// JSON-RPC request id counter (outbound client requests).
-    rpc_id: AtomicU64,
+    rpc_id: Arc<AtomicU64>,
     /// Live turn epoch (set on dispatch(Send), read by the reader to stamp).
     turn_gen: Arc<AtomicU64>,
     /// stdin shared with the reader task: dispatch writes client requests; the
@@ -957,7 +957,18 @@ enum DiscoveryKind {
     /// permission-tier enum (feature 012). codex sends no `collaborationMode/list`.
     Permissions,
     Checkpoints,
-    Rewind,
+    Rewind {
+        num_turns: u32,
+    },
+    /// Fallback when `thread/rollback` is rejected on Codex 0.166+: fetch
+    /// `thread/turns/list` to pick `beforeTurnId` and send `thread/revert`.
+    RewindTurnsForRevert {
+        num_turns: u32,
+    },
+    /// Final `thread/revert` response with the expected surviving turn count.
+    RewindRevert {
+        to_turn: u64,
+    },
 }
 
 /// Per-session handshake-discovered capability lists (B-CODEX-MODEL-LIST).
@@ -999,6 +1010,8 @@ struct CodexReaderState {
     event_tx: broadcast::Sender<SessionEnvelope>,
     thread_binding: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
+    turn_ids: Arc<Mutex<Vec<String>>>,
+    rpc_id: Arc<AtomicU64>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
@@ -1037,6 +1050,8 @@ fn start_codex_reader(
             state.event_tx,
             state.thread_binding,
             state.active_turn_id,
+            state.turn_ids,
+            state.rpc_id,
             state.pending_auth_id,
             state.pending_tool_approvals,
             state.pending_sends,
@@ -1244,9 +1259,11 @@ impl CodexSessionBackend {
         title_gen: Arc<TitleGen>,
     ) -> Self {
         let io: Arc<dyn AgentIo> = Arc::from(io);
+        let rpc_id = Arc::new(AtomicU64::new(0));
         let turn_gen = Arc::new(AtomicU64::new(0));
         let thread_binding = Arc::new(Mutex::new(None));
         let active_turn_id = Arc::new(Mutex::new(None));
+        let turn_ids = Arc::new(Mutex::new(Vec::new()));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let current_model = Arc::new(Mutex::new(None));
@@ -1273,6 +1290,8 @@ impl CodexSessionBackend {
             event_tx: event_tx.clone(),
             thread_binding: thread_binding.clone(),
             active_turn_id: active_turn_id.clone(),
+            turn_ids: turn_ids.clone(),
+            rpc_id: rpc_id.clone(),
             pending_auth_id: pending_auth_id.clone(),
             pending_tool_approvals: pending_tool_approvals.clone(),
             pending_sends: pending_sends.clone(),
@@ -1320,7 +1339,7 @@ impl CodexSessionBackend {
         Self {
             session_id,
             capabilities: codex_capabilities(),
-            rpc_id: AtomicU64::new(0),
+            rpc_id,
             turn_gen,
             stdin,
             event_tx,
@@ -1587,6 +1606,8 @@ async fn reader_task(
     event_tx: broadcast::Sender<SessionEnvelope>,
     thread_binding: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
+    turn_ids: Arc<Mutex<Vec<String>>>,
+    rpc_id: Arc<AtomicU64>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
@@ -1751,6 +1772,12 @@ async fn reader_task(
                             // turn/interrupt{turnId} + turn/steer{expectedTurnId}).
                             if let Some(tid) = params.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str) {
                                 *active_turn_id.lock().await = Some(tid.to_string());
+                                {
+                                    let mut history = turn_ids.lock().await;
+                                    if history.last().map(String::as_str) != Some(tid) {
+                                        history.push(tid.to_string());
+                                    }
+                                }
                                 // Fork anchoring: lower codex's OWN turn id so the
                                 // conversation layer stamps it onto this turn's
                                 // message rows (`messages.backend_turn_id`) — the
@@ -2040,69 +2067,155 @@ async fn reader_task(
                             // (next_cursor) is ignored — first page bounds the N2
                             // unbounded-catalog risk (we don't chase the cursor).
                             let disc_kind = pending_discovery.lock().await.remove(&rid);
-                            if let Some(kind) = disc_kind
-                                && let Some(result) = frame.get("result")
-                            {
-                                match kind {
-                                    DiscoveryKind::Models | DiscoveryKind::Permissions => {
-                                        fill_discovery(kind, result, &discovered);
-                                        // Signal the async catalog arrival so the conversation
-                                        // re-projects the model/mode picker (the ACP
-                                        // `emit_snapshot_events` analogue). model/list and
-                                        // permissionProfile/list are SEPARATE responses; emit a
-                                        // full snapshot of whatever `discovered` holds now, so the
-                                        // first arrival already lights the picker and later ones
-                                        // refine it. Without this the frontend, which read an empty
-                                        // `config_options` on open, never re-fetches and the
-                                        // selectors stay disabled. (codex's modes come from
-                                        // permissionProfile/list — the fixed permission-tier enum.)
-                                        let (models, modes) = {
-                                            let disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-                                            (disc.models.clone(), disc.modes.clone())
-                                        };
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::CatalogUpdated {
-                                                models,
-                                                modes,
-                                                // The static bridge-parity command table (codex has
-                                                // no discovery wire) — carried on the catalog event
-                                                // so the agent_metadata writeback + the frontend
-                                                // AvailableCommands push see it (ELECTRON-3PX).
-                                                slash_commands: builtin_slash_commands(),
-                                            },
-                                        );
+                            if let Some(kind) = disc_kind {
+                                if let Some(result) = frame.get("result") {
+                                    match kind {
+                                        DiscoveryKind::Models | DiscoveryKind::Permissions => {
+                                            fill_discovery(kind, result, &discovered);
+                                            let (models, modes) = {
+                                                let disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                                                (disc.models.clone(), disc.modes.clone())
+                                            };
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::CatalogUpdated {
+                                                    models,
+                                                    modes,
+                                                    slash_commands: builtin_slash_commands(),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::Checkpoints => {
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::CheckpointList {
+                                                    entries: map_turns_to_checkpoints(result),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::Rewind { num_turns } => {
+                                            {
+                                                let mut history = turn_ids.lock().await;
+                                                let drop_n = (num_turns as usize).min(history.len());
+                                                let keep = history.len() - drop_n;
+                                                history.truncate(keep);
+                                            }
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::Rewound {
+                                                    to_turn: rollback_to_turn(result),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::RewindTurnsForRevert { num_turns } => {
+                                            let turn_list = result
+                                                .get("data")
+                                                .and_then(Value::as_array)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let n = num_turns as usize;
+                                            if let Some(tid) = thread_binding.lock().await.clone()
+                                                && n > 0
+                                                && turn_list.len() >= n
+                                                && let Some(before_turn_id) = turn_list[turn_list.len() - n]
+                                                    .get("id")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_owned)
+                                            {
+                                                let split_idx = turn_list.len() - n;
+                                                let revert_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                                pending_discovery.lock().await.insert(
+                                                    revert_id,
+                                                    DiscoveryKind::RewindRevert {
+                                                        to_turn: split_idx as u64,
+                                                    },
+                                                );
+                                                write_stdin_frame(
+                                                    &stdin,
+                                                    json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": revert_id,
+                                                        "method": "thread/revert",
+                                                        "params": {
+                                                            "threadId": tid,
+                                                            "beforeTurnId": before_turn_id
+                                                        }
+                                                    }),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        DiscoveryKind::RewindRevert { to_turn } => {
+                                            turn_ids.lock().await.truncate(to_turn as usize);
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::Rewound { to_turn },
+                                            );
+                                        }
                                     }
-                                    DiscoveryKind::Checkpoints => {
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::CheckpointList {
-                                                entries: map_turns_to_checkpoints(result),
+                                } else if let Some(msg) = error_message.as_deref()
+                                    && let DiscoveryKind::Rewind { num_turns } = kind
+                                    && msg.contains("unknown variant")
+                                    && msg.contains("thread/rollback")
+                                    && let Some(tid) = thread_binding.lock().await.clone()
+                                {
+                                    // Codex 0.166+ removed `thread/rollback` in favor of
+                                    // `thread/revert { threadId, beforeTurnId }`.
+                                    let fallback_target = {
+                                        let history = turn_ids.lock().await;
+                                        let n = num_turns as usize;
+                                        if n > 0 && history.len() >= n {
+                                            let split_idx = history.len() - n;
+                                            Some((split_idx, history[split_idx].clone()))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((split_idx, before_turn_id)) = fallback_target {
+                                        let revert_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                        pending_discovery.lock().await.insert(
+                                            revert_id,
+                                            DiscoveryKind::RewindRevert {
+                                                to_turn: split_idx as u64,
                                             },
                                         );
-                                    }
-                                    DiscoveryKind::Rewind => {
-                                        // G3 up-leg: thread/rollback response → Rewound
-                                        // {to_turn}. to_turn = the post-rollback history-
-                                        // end turn count (result.thread.turns.len(), the
-                                        // turns codex re-sends populated only on rollback/
-                                        // resume/fork/read). The orchestrator rehydrates to
-                                        // it / the conversation forks from it (T17); the
-                                        // reducer ignores it (no FSM phase change). Without
-                                        // this receipt the rollback silently mutated codex
-                                        // history with no upward signal (GAP-B).
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::Rewound {
-                                                to_turn: rollback_to_turn(result),
-                                            },
-                                        );
+                                        write_stdin_frame(
+                                            &stdin,
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": revert_id,
+                                                "method": "thread/revert",
+                                                "params": {
+                                                    "threadId": tid,
+                                                    "beforeTurnId": before_turn_id
+                                                }
+                                            }),
+                                        )
+                                        .await;
+                                    } else {
+                                        let list_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                        pending_discovery
+                                            .lock()
+                                            .await
+                                            .insert(list_id, DiscoveryKind::RewindTurnsForRevert { num_turns });
+                                        write_stdin_frame(
+                                            &stdin,
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": list_id,
+                                                "method": "thread/turns/list",
+                                                "params": { "threadId": tid }
+                                            }),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -2502,7 +2615,10 @@ fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::syn
         }
         // Checkpoints → CheckpointList event, Rewind → Rewound event: both mapped at
         // the call site, not a cache fill — fill_discovery is never called for them.
-        DiscoveryKind::Checkpoints | DiscoveryKind::Rewind => {}
+        DiscoveryKind::Checkpoints
+        | DiscoveryKind::Rewind { .. }
+        | DiscoveryKind::RewindTurnsForRevert { .. }
+        | DiscoveryKind::RewindRevert { .. } => {}
     }
 }
 
@@ -2756,6 +2872,17 @@ async fn handle_reverse_rpc(
     }
 }
 
+async fn write_stdin_frame(stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>, frame: Value) {
+    let mut guard = stdin.lock().await;
+    let Some(w) = guard.as_mut() else { return };
+    use tokio::io::AsyncWriteExt;
+    if let Ok(mut line) = serde_json::to_vec(&frame) {
+        line.push(b'\n');
+        let _ = w.write_all(&line).await;
+        let _ = w.flush().await;
+    }
+}
+
 /// Write a JSON-RPC ERROR response (`{jsonrpc, id, error{code,message}}`) to the
 /// shared stdin. Used by the reader to auto-reject blocking infra reverse-RPCs
 /// (A2/A3) so the JSON-RPC channel never deadlocks. Best-effort: a closed stdin
@@ -2770,14 +2897,7 @@ async fn write_reverse_error(
         return; // a notification, not a request — nothing to answer
     }
     let frame = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
-    let mut guard = stdin.lock().await;
-    let Some(w) = guard.as_mut() else { return };
-    use tokio::io::AsyncWriteExt;
-    if let Ok(mut line) = serde_json::to_vec(&frame) {
-        line.push(b'\n');
-        let _ = w.write_all(&line).await;
-        let _ = w.flush().await;
-    }
+    write_stdin_frame(stdin, frame).await;
 }
 
 /// Map a codex server notification → canonical SessionEvent(s). The A1 fix lives
@@ -2829,8 +2949,8 @@ fn map_notification(method: &str, params: &Value) -> Vec<SessionEvent> {
         // reconcile lives in the reader loop via a single per-turn `terminated`
         // flag (NOT turnId dedup — codex does not guarantee matching turnIds across
         // the two signals); map_notification just classifies — see reconcile_terminal.
-        "turn/completed" | "thread/status/changed" => {
-            // handled by reconcile_terminal in the caller (needs per-turn state)
+        "turn/completed" | "thread/status/changed" | "thread/reverted" => {
+            // handled by reconcile_terminal in the caller (or benign revert confirmation)
             vec![]
         }
         // thread/settings/updated → ConfigChanged (frozen C6 §6): the
@@ -4399,7 +4519,10 @@ impl SessionBackend for CodexSessionBackend {
                     .await?;
                 let tid = self.bound_thread().await?;
                 let id = self.next_rpc_id();
-                self.pending_discovery.lock().await.insert(id, DiscoveryKind::Rewind);
+                self.pending_discovery
+                    .lock()
+                    .await
+                    .insert(id, DiscoveryKind::Rewind { num_turns });
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/rollback",
                     "params": { "threadId": tid, "numTurns": num_turns }
@@ -7027,6 +7150,63 @@ mod tests {
             to_turn,
             Some(2),
             "rollback response (2 surviving turns) → Rewound{{to_turn:2}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_rewind_falls_back_to_thread_revert_on_codex_0166() {
+        use futures_util::StreamExt as _;
+        let prefix = concat!(
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-rev"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"turn-1"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"turn-2"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-2","status":"completed"}}}"#,
+            "\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let tail = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid request: unknown variant `thread/rollback`, expected one of `thread/revert`"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"th-rev","turns":[]}}}"#,
+            "\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let fake = FakeAgentIo::never_exits(prefix).with_gated_tail(tail);
+        let release = fake.stdout_releaser();
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-rev", Box::new(fake)).await;
+        let mut events = backend.events();
+
+        backend
+            .dispatch(Command::Rewind { num_turns: 1 })
+            .await
+            .expect("rewind accepted");
+        release();
+
+        let to_turn = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Rewound { to_turn } = env.event {
+                    return Some(to_turn);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        assert_eq!(to_turn, Some(1));
+
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains("thread/revert") && written.contains(r#""beforeTurnId":"turn-2""#),
+            "expected thread/revert fallback with beforeTurnId=turn-2, got: {written}"
         );
     }
 

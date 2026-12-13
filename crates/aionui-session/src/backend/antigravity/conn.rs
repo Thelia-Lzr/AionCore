@@ -196,6 +196,11 @@ pub fn antigravity_modes() -> Vec<ModeInfo> {
             "Accept Edits",
             Some("File edits are auto-approved; commands still ask."),
         ),
+        (
+            "auto",
+            "Auto",
+            Some("Auto-approve routine edits and commands."),
+        ),
         ("plan", "Plan", Some("Research and plan only.")),
         (
             "yolo",
@@ -1778,26 +1783,26 @@ mod tests {
         assert_eq!(caps.current_model.as_deref(), Some("gemini-3.1-pro-high"));
         assert_eq!(
             caps.available_modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["default", "accept-edits", "plan", "yolo"]
+            vec!["default", "accept-edits", "auto", "plan", "yolo"]
         );
         assert_eq!(caps.current_mode.as_deref(), Some("plan"));
     }
 
     #[test]
-    fn modes_are_agys_three_plus_the_full_auto_sentinel() {
-        // agy's own axis is default / accept-edits / plan. `yolo` is AionUi's
+    fn modes_are_agys_four_plus_the_full_auto_sentinel() {
+        // agy's own axis is default / accept-edits / auto / plan. `yolo` is AionUi's
         // sentinel for "no approval prompts" — offered as a choice so a user can
         // pick full auto deliberately, and carried by teams / scheduled runs.
         let modes = antigravity_modes();
         assert_eq!(
             modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["default", "accept-edits", "plan", "yolo"]
+            vec!["default", "accept-edits", "auto", "plan", "yolo"]
         );
         assert_eq!(modes[1].name, "Accept Edits");
 
-        // The two agy explains itself, in agy's own words, plus the sentinel:
+        // The modes agy explains itself, in agy's own words, plus the sentinel:
         // a mode whose consequence is invisible must say what it does.
-        for id in ["accept-edits", "plan", "yolo"] {
+        for id in ["accept-edits", "auto", "plan", "yolo"] {
             let m = modes.iter().find(|m| m.id == id).unwrap();
             assert!(m.description.is_some(), "{id} needs a description");
         }

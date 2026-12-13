@@ -1644,7 +1644,22 @@ mod tests {
         // when none of the CLIs are installed on the test host.
         let reg = registry().await;
         let all = reg.list_all_including_hidden().await;
-        assert_eq!(all.len(), 44, "seed rows: 42 pre-existing + antigravity + minimax-code");
+        assert_eq!(
+            all.len(),
+            45,
+            "seed rows: 42 pre-existing + antigravity + minimax-code + deepseek-harness"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_builtin_deepseek_harness_uses_dsh_acp_profile() {
+        let reg = registry().await;
+        let m = reg.find_builtin_by_backend("deepseek-harness").await.unwrap();
+        assert_eq!(m.name, "DeepSeek Harness");
+        assert_eq!(m.command.as_deref(), Some("dsh"));
+        assert_eq!(m.args, vec!["--profile", "acp"]);
+        assert_eq!(m.agent_source_info.binary_name.as_deref(), Some("dsh"));
+        assert_eq!(m.icon.as_deref(), Some("/api/assets/logos/ai-major/deepseek.svg"));
     }
 
     #[tokio::test]
@@ -1807,7 +1822,7 @@ mod tests {
         let reg = registry().await;
         let all = reg.list_all_including_hidden().await;
         let count = |t: AgentType| all.iter().filter(|m| m.agent_type == t).count();
-        assert_eq!(count(AgentType::Acp), 40);
+        assert_eq!(count(AgentType::Acp), 41);
         assert_eq!(count(AgentType::Nanobot), 1);
         assert_eq!(count(AgentType::OpenclawGateway), 1);
         assert_eq!(count(AgentType::Aionrs), 1);
@@ -2029,7 +2044,7 @@ mod tests {
     async fn diagnostic_snapshot_pairs_rows_with_reasons() {
         let reg = registry().await;
         let snapshot = reg.diagnostic_snapshot().await;
-        assert_eq!(snapshot.len(), 44, "every row appears once");
+        assert_eq!(snapshot.len(), 45, "every row appears once");
 
         for (meta, reason) in &snapshot {
             match (meta.available, reason) {
