@@ -92,47 +92,10 @@ fn store_models(models: &[ModelInfo]) {
 /// refusal ours; leaving it to agy would mean silent approval.
 const PERMISSION_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Which text represents the turn's reply, given agy's terminal frame.
-///
-/// agy's `result.response` is the SAME reply the deltas carried, but assembled
-/// once and therefore intact — the deltas are cut on byte boundaries and mangle
-/// any multi-byte character that straddles two of them (verified against agy
-/// 1.1.9: `--output-format stream-json` yields U+FFFD where `json`/`text` do
-/// not). So the terminal frame wins whenever it actually carries the reply.
-///
-/// On a failed turn `result_text` is the error, not the reply, so the buffered
-/// deltas are the only reply there is.
-fn final_turn_text(is_error: bool, result_text: &str, buffered: &str) -> Option<String> {
-    let authoritative = (!is_error && !result_text.is_empty()).then(|| result_text.to_owned());
-    authoritative
-        .or_else(|| (!buffered.is_empty()).then(|| buffered.to_owned()))
-        .filter(|t| !t.is_empty())
-}
-
-/// Append one `text_delta` to the turn's buffered reply, collapsing the
-/// U+FFFD run agy leaves at the join.
-///
-/// A multi-byte character agy cuts across two deltas arrives as a U+FFFD run —
-/// a suffix on one delta plus a prefix on the next — that together stand for
-/// exactly ONE lost character (measured against agy 1.1.14:
-/// samples/antigravity-cli/1.1.14/print_stream-json_long_chinese_fffd.ndjson,
-/// 49 of 49 splits are a 1+2 or 2+1 suffix/prefix pair, never mid-delta).
-/// The bytes are gone before agy serializes the frame, so the character cannot
-/// be restored — but it can be shown as one U+FFFD instead of three. Only the
-/// join case is touched: a U+FFFD away from a boundary passes through, since
-/// only the buffered fallback of a failed or cancelled turn ever renders this
-/// text (a successful turn is replaced wholesale by `result.response`).
-fn append_delta(buffered: &mut String, delta: &str) {
-    const REPLACEMENT: char = '\u{FFFD}';
-    let mut delta = delta;
-    if buffered.ends_with(REPLACEMENT) && delta.starts_with(REPLACEMENT) {
-        while buffered.ends_with(REPLACEMENT) {
-            buffered.pop();
-        }
-        delta = delta.trim_start_matches(REPLACEMENT);
-        buffered.push(REPLACEMENT);
-    }
-    buffered.push_str(delta);
+/// Emit `result.response` as a fallback only when the turn succeeded without
+/// having streamed any `text_delta` frames.
+fn fallback_turn_text(emitted_any_delta: bool, is_error: bool, result_text: &str) -> Option<String> {
+    (!emitted_any_delta && !is_error && !result_text.is_empty()).then(|| result_text.to_owned())
 }
 
 /// agy's declared capability surface.
@@ -727,14 +690,8 @@ impl AntigravitySessionBackend {
             let mut translator = Translator::default();
             let mut saw_terminal = false;
 
-            // agy corrupts multi-byte characters when it splits `text_delta`
-            // (it cuts on byte boundaries, so a Chinese character straddling
-            // two deltas arrives as two U+FFFD). Its `result` frame carries the
-            // same reply intact, so assistant text is held back here and
-            // emitted once, from the authoritative source.
-            let mut buffered_text = String::new();
+            let mut emitted_any_delta = false;
             let mut text_item_id = String::new();
-            let mut text_flushed = false;
 
             if let Some((_stdin, stdout)) = proc.take_stdio().await {
                 let mut lines = BufReader::new(stdout).lines();
@@ -744,9 +701,16 @@ impl AntigravitySessionBackend {
                         match out {
                             SessionEvent::MessageDelta { item_id, text } => {
                                 if text_item_id.is_empty() {
-                                    text_item_id = item_id;
+                                    text_item_id = item_id.clone();
                                 }
-                                append_delta(&mut buffered_text, &text);
+                                if !text.is_empty() {
+                                    emitted_any_delta = true;
+                                    let _ = event_tx.send(SessionEnvelope {
+                                        session_id: session_id.clone(),
+                                        turn_gen,
+                                        event: SessionEvent::MessageDelta { item_id, text },
+                                    });
+                                }
                             }
                             SessionEvent::TurnResult {
                                 ref is_error,
@@ -754,8 +718,7 @@ impl AntigravitySessionBackend {
                                 ..
                             } => {
                                 saw_terminal = true;
-                                if let Some(text) = final_turn_text(*is_error, result_text, &buffered_text) {
-                                    text_flushed = true;
+                                if let Some(text) = fallback_turn_text(emitted_any_delta, *is_error, result_text) {
                                     let _ = event_tx.send(SessionEnvelope {
                                         session_id: session_id.clone(),
                                         turn_gen,
@@ -781,20 +744,6 @@ impl AntigravitySessionBackend {
                         }
                     }
                 }
-            }
-
-            // Cancelled or crashed: no `result` frame ever arrives, so the text
-            // gathered so far is all there is. Losing the partial reply would be
-            // worse than showing agy's own mojibake.
-            if !text_flushed && !buffered_text.is_empty() {
-                let _ = event_tx.send(SessionEnvelope {
-                    session_id: session_id.clone(),
-                    turn_gen,
-                    event: SessionEvent::MessageDelta {
-                        item_id: text_item_id,
-                        text: std::mem::take(&mut buffered_text),
-                    },
-                });
             }
 
             if let Some(id) = translator.backend_session_id() {
@@ -1957,72 +1906,14 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_frame_wins_because_the_deltas_are_mangled() {
-        // agy cuts `text_delta` on byte boundaries, so a multi-byte character
-        // split across two deltas arrives as a pair of U+FFFD. Its `result`
-        // frame carries the same reply assembled once, hence intact.
-        let buffered = "\u{fffd}\u{fffd}建 Web 应用程序";
-        let clean = "设计和构建 Web 应用程序";
-        assert_eq!(final_turn_text(false, clean, buffered).as_deref(), Some(clean));
-    }
-
-    #[test]
-    fn a_failed_turn_keeps_the_reply_it_managed_to_stream() {
-        // On failure `result_text` is the error message, not the reply.
-        let out = final_turn_text(true, "authentication failed", "partial reply");
-        assert_eq!(out.as_deref(), Some("partial reply"));
-    }
-
-    #[test]
-    fn a_terminal_frame_without_a_reply_falls_back_to_the_deltas() {
+    fn fallback_turn_text_emits_only_when_no_deltas_were_streamed() {
+        assert_eq!(fallback_turn_text(true, false, "full reply"), None);
         assert_eq!(
-            final_turn_text(false, "", "streamed only").as_deref(),
-            Some("streamed only")
+            fallback_turn_text(false, false, "full reply").as_deref(),
+            Some("full reply")
         );
-    }
-
-    #[test]
-    fn a_turn_with_no_text_at_all_emits_nothing() {
-        // A tool-only turn must not produce an empty assistant bubble.
-        assert_eq!(final_turn_text(false, "", ""), None);
-        assert_eq!(final_turn_text(true, "", ""), None);
-    }
-
-    #[test]
-    fn a_split_character_collapses_to_one_replacement_at_the_join() {
-        // agy 1.1.14 splits a 3-byte character into a 2-U+FFFD suffix plus a
-        // 1-U+FFFD prefix, or the 1+2 mirror (samples/antigravity-cli/1.1.14/
-        // print_stream-json_long_chinese_fffd.ndjson). One lost character must
-        // render as ONE marker, not three.
-        let mut buf = String::from("报告概述与背\u{fffd}\u{fffd}");
-        append_delta(&mut buf, "\u{fffd}\n\n在现代");
-        assert_eq!(buf, "报告概述与背\u{fffd}\n\n在现代");
-
-        let mut buf = String::from("性能\u{fffd}");
-        append_delta(&mut buf, "\u{fffd}\u{fffd}优化");
-        assert_eq!(buf, "性能\u{fffd}优化");
-    }
-
-    #[test]
-    fn a_replacement_on_only_one_side_of_the_join_is_kept() {
-        // A marker without a counterpart across the join is not a split
-        // character — it must survive untouched.
-        let mut buf = String::from("结尾\u{fffd}");
-        append_delta(&mut buf, "继续");
-        assert_eq!(buf, "结尾\u{fffd}继续");
-
-        let mut buf = String::from("结尾");
-        append_delta(&mut buf, "\u{fffd}继续");
-        assert_eq!(buf, "结尾\u{fffd}继续");
-    }
-
-    #[test]
-    fn a_replacement_away_from_the_join_passes_through() {
-        // Only join runs are collapsed; anything mid-delta is the model's own
-        // text, and the capture shows agy never mangles mid-delta.
-        let mut buf = String::from("前文");
-        append_delta(&mut buf, "中间\u{fffd}\u{fffd}还在");
-        assert_eq!(buf, "前文中间\u{fffd}\u{fffd}还在");
+        assert_eq!(fallback_turn_text(false, true, "authentication failed"), None);
+        assert_eq!(fallback_turn_text(false, false, ""), None);
     }
 
     #[test]
