@@ -1583,6 +1583,9 @@ async fn upsert_test_assistant_definition_with_thought_level(
         default_disabled_builtin_skill_ids: "[]",
         default_mcps_mode: "auto",
         default_mcp_ids: "[]",
+        subagent_callable: false,
+        fallback_agent_id: None,
+        fallback_model_value: None,
     })
     .await
     .unwrap();
@@ -7752,6 +7755,9 @@ async fn create_resolves_assistant_snapshot_and_updates_preferences() {
             default_disabled_builtin_skill_ids: "[]",
             default_mcps_mode: "auto",
             default_mcp_ids: "[]",
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         })
         .await
         .unwrap();
@@ -7924,6 +7930,9 @@ async fn existing_conversation_reads_current_assistant_identity() {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             },
         )
         .await
@@ -7986,6 +7995,9 @@ async fn existing_conversation_reads_current_assistant_identity() {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             },
         )
         .await
@@ -8060,6 +8072,9 @@ async fn create_routes_asset_avatar_in_assistant_identity_through_backend() {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             },
         )
         .await
@@ -8226,6 +8241,9 @@ async fn create_prefers_assistant_snapshot_over_legacy_runtime_seed_fields() {
             default_disabled_builtin_skill_ids: "[]",
             default_mcps_mode: "auto",
             default_mcp_ids: "[]",
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         })
         .await
         .unwrap();
@@ -8397,6 +8415,9 @@ async fn create_does_not_overwrite_preferences_for_fixed_skills_and_mcps() {
             default_disabled_builtin_skill_ids: r#"["todo-tracker"]"#,
             default_mcps_mode: "fixed",
             default_mcp_ids: r#"["mcp-fixed"]"#,
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         })
         .await
         .unwrap();
@@ -8505,6 +8526,9 @@ async fn create_with_auto_builtin_defaults_without_preferences_keeps_snapshot_va
             default_disabled_builtin_skill_ids: "[]",
             default_mcps_mode: "auto",
             default_mcp_ids: "[]",
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         })
         .await
         .unwrap();
@@ -9974,4 +9998,85 @@ mod session_mentions_integration {
             );
         }
     }
+
+#[tokio::test]
+async fn create_from_assistant_persists_fallback_agent_and_model_in_extra() {
+    let resolver = Arc::new(FixedSkillResolver {
+        names: vec!["cron".into()],
+    });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([("preset-fb".to_string(), "rule body".to_string())]),
+    });
+    let (svc, _broadcaster, _repo, definition_repo, state_repo, _preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    let workspace = ensure_test_workspace_path();
+
+    definition_repo
+        .upsert_for_user(
+            "user-1",
+            &UpsertAssistantDefinitionParams {
+            id: "asstdef_preset_fb",
+            assistant_id: "preset-fb",
+            source: "user",
+            owner_type: "user",
+            source_ref: Some("preset-fb"),
+            name: "Fallback Assistant",
+            name_i18n: "{}",
+            description: Some("desc"),
+            description_i18n: "{}",
+            avatar_type: "emoji",
+            avatar_value: Some("🤖"),
+            agent_id: "claude",
+            rule_resource_type: "user_file",
+            rule_resource_ref: Some("preset-fb"),
+            recommended_prompts: "[]",
+            recommended_prompts_i18n: "{}",
+            default_model_mode: "fixed",
+            default_model_value: Some("claude-sonnet-4-5"),
+            default_permission_mode: "auto",
+            default_permission_value: None,
+            default_thought_level_mode: "auto",
+            default_thought_level_value: None,
+            default_skills_mode: "fixed",
+            default_skill_ids: "[]",
+            custom_skill_names: "[]",
+            default_disabled_builtin_skill_ids: "[]",
+            default_mcps_mode: "auto",
+            default_mcp_ids: "[]",
+            subagent_callable: true,
+            fallback_agent_id: Some("codex"),
+            fallback_model_value: Some("gpt-5.3-codex"),
+        },
+        )
+        .await
+        .unwrap();
+    state_repo
+        .upsert_for_user(
+            "user-1",
+            &UpsertAssistantOverlayParams {
+                assistant_definition_id: "asstdef_preset_fb",
+                enabled: true,
+                sort_order: 0,
+                agent_id_override: None,
+                last_used_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let req: CreateConversationRequest = serde_json::from_value(serde_json::json!({
+        "assistant": {
+            "id": "preset-fb",
+            "locale": "en-US"
+        },
+        "extra": {
+            "workspace": workspace
+        }
+    }))
+    .unwrap();
+
+    let resp = svc.create("user-1", req).await.unwrap();
+    assert_eq!(resp.extra["fallback_agent_id"].as_str(), Some("codex"));
+    assert_eq!(resp.extra["fallback_model_value"].as_str(), Some("gpt-5.3-codex"));
+}
 }

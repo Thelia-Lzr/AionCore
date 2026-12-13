@@ -304,6 +304,19 @@ impl AssistantService {
                 .filter(|definition| definition.source == "builtin")
                 .and_then(|definition| definition.default_thought_level_value.as_deref());
 
+            let subagent_callable = existing_definition
+                .as_ref()
+                .filter(|definition| definition.source == "builtin")
+                .is_some_and(|definition| definition.subagent_callable);
+            let fallback_agent_id = existing_definition
+                .as_ref()
+                .filter(|definition| definition.source == "builtin")
+                .and_then(|definition| definition.fallback_agent_id.as_deref());
+            let fallback_model_value = existing_definition
+                .as_ref()
+                .filter(|definition| definition.source == "builtin")
+                .and_then(|definition| definition.fallback_model_value.as_deref());
+
             self.definition_repo
                 .upsert_global(&UpsertAssistantDefinitionParams {
                     id: &definition_id,
@@ -338,6 +351,9 @@ impl AssistantService {
                     default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
                     default_mcps_mode: "auto",
                     default_mcp_ids: "[]",
+                    subagent_callable,
+                    fallback_agent_id,
+                    fallback_model_value,
                 })
                 .await
                 .map_err(|e| AssistantError::Internal(format!("upsert builtin definition: {e}")))?;
@@ -665,6 +681,9 @@ impl AssistantService {
                     default_disabled_builtin_skill_ids: "[]".into(),
                     default_mcps_mode: "auto".into(),
                     default_mcp_ids: "[]".into(),
+                    subagent_callable: false,
+                    fallback_agent_id: None,
+                    fallback_model_value: None,
                     created_at: 0,
                     updated_at: 0,
                     deleted_at: None,
@@ -746,11 +765,20 @@ impl AssistantService {
             .await?;
         let agent_id = match requested_agent_id {
             Some(agent_id) => agent_id.to_string(),
-            None => match existing_definition {
-                Some(definition) => definition.agent_id,
+            None => match existing_definition.as_ref() {
+                Some(definition) => definition.agent_id.clone(),
                 None => self.resolve_default_agent_id_for_user(user_id).await?,
             },
         };
+        let subagent_callable = existing_definition
+            .as_ref()
+            .is_some_and(|definition| definition.subagent_callable);
+        let fallback_agent_id = existing_definition
+            .as_ref()
+            .and_then(|definition| definition.fallback_agent_id.as_deref());
+        let fallback_model_value = existing_definition
+            .as_ref()
+            .and_then(|definition| definition.fallback_model_value.as_deref());
         self.resolve_runtime_backend_for_agent_id(user_id, &agent_id).await?;
 
         self.definition_repo
@@ -785,6 +813,9 @@ impl AssistantService {
                     default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
                     default_mcps_mode: "auto",
                     default_mcp_ids: "[]",
+                    subagent_callable,
+                    fallback_agent_id,
+                    fallback_model_value,
                 },
             )
             .await
@@ -1158,6 +1189,15 @@ impl AssistantService {
         };
         self.resolve_runtime_backend_for_agent_id(user_id, &resolved_agent_id)
             .await?;
+        if let Some(fallback_agent_id) = req
+            .fallback_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.resolve_runtime_backend_for_agent_id(user_id, fallback_agent_id)
+                .await?;
+        }
         let avatar = self.normalize_user_avatar_input(user_id, &id, req.avatar.as_deref())?;
         let params = CreateAssistantParams {
             id: &id,
@@ -1259,6 +1299,15 @@ impl AssistantService {
                     self.resolve_runtime_backend_for_agent_id(user_id, requested_agent_id)
                         .await?;
                 }
+                if let Some(fallback_agent_id) = req
+                    .fallback_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.resolve_runtime_backend_for_agent_id(user_id, fallback_agent_id)
+                        .await?;
+                }
                 self.apply_detail_overrides_for_user(user_id, id, detail_overrides, reset_model_and_permission)
                     .await?;
                 let definition = self
@@ -1309,6 +1358,15 @@ impl AssistantService {
 
                 let serialized = SerializedFields::from_update(&req)?;
                 let detail_overrides = SerializedDetailOverrides::from_update(&req)?;
+                if let Some(fallback_agent_id) = req
+                    .fallback_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.resolve_runtime_backend_for_agent_id(user_id, fallback_agent_id)
+                        .await?;
+                }
                 let current_definition = self
                     .definition_repo
                     .get_by_assistant_id_for_user(user_id, id)
@@ -1368,6 +1426,15 @@ impl AssistantService {
         };
         if let Some(agent_id) = requested_agent_id.as_deref() {
             self.resolve_runtime_backend_for_agent_id(user_id, agent_id).await?;
+        }
+        if let Some(fallback_agent_id) = req
+            .fallback_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.resolve_runtime_backend_for_agent_id(user_id, fallback_agent_id)
+                .await?;
         }
         let reset_model_and_permission = requested_agent_id
             .as_deref()
@@ -2613,6 +2680,9 @@ impl AssistantService {
             team_selectable: projection.team_selectable,
             team_block_reason: projection.team_block_reason.clone(),
             deletable: projection.deletable,
+            subagent_callable: definition.subagent_callable,
+            fallback_agent_id: definition.fallback_agent_id.clone(),
+            fallback_model_value: definition.fallback_model_value.clone(),
         })
     }
 
@@ -2720,6 +2790,9 @@ impl AssistantService {
                 last_disabled_builtin_skill_ids,
                 last_mcp_ids,
             },
+            subagent_callable: definition.subagent_callable,
+            fallback_agent_id: definition.fallback_agent_id.clone(),
+            fallback_model_value: definition.fallback_model_value.clone(),
         })
     }
 }
@@ -2990,6 +3063,20 @@ struct SerializedDetailOverrides {
     default_skill_ids: Option<String>,
     default_mcps_mode: Option<String>,
     default_mcp_ids: Option<String>,
+    subagent_callable: Option<bool>,
+    fallback_agent_id: Option<Option<String>>,
+    fallback_model_value: Option<Option<String>>,
+}
+
+fn normalize_optional_field(value: Option<&str>) -> Option<Option<String>> {
+    value.map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 impl SerializedDetailOverrides {
@@ -2998,6 +3085,9 @@ impl SerializedDetailOverrides {
             req.recommended_prompts.as_deref(),
             req.recommended_prompts_i18n.as_ref(),
             req.defaults.as_ref(),
+            req.subagent_callable,
+            req.fallback_agent_id.as_deref(),
+            req.fallback_model_value.as_deref(),
         )
     }
 
@@ -3006,6 +3096,9 @@ impl SerializedDetailOverrides {
             req.recommended_prompts.as_deref(),
             req.recommended_prompts_i18n.as_ref(),
             req.defaults.as_ref(),
+            req.subagent_callable,
+            req.fallback_agent_id.as_deref(),
+            req.fallback_model_value.as_deref(),
         )
     }
 
@@ -3013,12 +3106,18 @@ impl SerializedDetailOverrides {
         recommended_prompts: Option<&[String]>,
         _recommended_prompts_i18n: Option<&HashMap<String, Vec<String>>>,
         defaults: Option<&AssistantDefaultsRequest>,
+        subagent_callable: Option<bool>,
+        fallback_agent_id: Option<&str>,
+        fallback_model_value: Option<&str>,
     ) -> Result<Self, AssistantError> {
         let mut result = Self {
             recommended_prompts: encode_str_list(recommended_prompts)?,
             // User-defined assistants currently have no locale-aware editor.
             // Keep unified storage canonical-only until product exposes it.
             recommended_prompts_i18n: None,
+            subagent_callable,
+            fallback_agent_id: normalize_optional_field(fallback_agent_id),
+            fallback_model_value: normalize_optional_field(fallback_model_value),
             ..Default::default()
         };
 
@@ -3066,6 +3165,9 @@ impl SerializedDetailOverrides {
             || self.default_skill_ids.is_some()
             || self.default_mcps_mode.is_some()
             || self.default_mcp_ids.is_some()
+            || self.subagent_callable.is_some()
+            || self.fallback_agent_id.is_some()
+            || self.fallback_model_value.is_some()
     }
 }
 
@@ -3118,6 +3220,15 @@ fn apply_detail_patch_to_definition(
     if let Some(value) = overrides.default_mcp_ids.as_deref() {
         definition.default_mcp_ids = value.to_string();
     }
+    if let Some(value) = overrides.subagent_callable {
+        definition.subagent_callable = value;
+    }
+    if let Some(value) = overrides.fallback_agent_id.as_ref() {
+        definition.fallback_agent_id = value.clone();
+    }
+    if let Some(value) = overrides.fallback_model_value.as_ref() {
+        definition.fallback_model_value = value.clone();
+    }
 }
 
 fn upsert_params_from_definition(definition: &AssistantDefinitionRow) -> UpsertAssistantDefinitionParams<'_> {
@@ -3150,6 +3261,9 @@ fn upsert_params_from_definition(definition: &AssistantDefinitionRow) -> UpsertA
         default_disabled_builtin_skill_ids: &definition.default_disabled_builtin_skill_ids,
         default_mcps_mode: &definition.default_mcps_mode,
         default_mcp_ids: &definition.default_mcp_ids,
+        subagent_callable: definition.subagent_callable,
+        fallback_agent_id: definition.fallback_agent_id.as_deref(),
+        fallback_model_value: definition.fallback_model_value.as_deref(),
     }
 }
 
@@ -3915,6 +4029,9 @@ mod tests {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             })
             .await
             .unwrap();
@@ -3970,6 +4087,9 @@ mod tests {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             })
             .await
             .unwrap();
@@ -4135,6 +4255,9 @@ mod tests {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             })
             .await
             .unwrap();
@@ -4277,6 +4400,9 @@ mod tests {
                 default_disabled_builtin_skill_ids: "[]",
                 default_mcps_mode: "auto",
                 default_mcp_ids: "[]",
+                subagent_callable: false,
+                fallback_agent_id: None,
+                fallback_model_value: None,
             })
             .await
             .unwrap();
@@ -6929,6 +7055,56 @@ mod tests {
         assert_eq!(created.agent_id, "8e1acf31");
     }
 
+    #[tokio::test]
+    async fn create_update_and_clear_subagent_callable_and_fallback_fields() {
+        let fx = fixture_with_options(FixtureOpts {
+            seed_platform: Some("openai"),
+            ..Default::default()
+        })
+        .await;
+
+        let created = fx
+            .service
+            .create(CreateAssistantRequest {
+                name: "SubAgent Researcher".into(),
+                agent_id: Some("632f31d2".into()),
+                subagent_callable: Some(true),
+                fallback_agent_id: Some("8e1acf31".into()),
+                fallback_model_value: Some("gpt-5.3-codex".into()),
+                ..req_default()
+            })
+            .await
+            .unwrap();
+
+        assert!(created.subagent_callable);
+        assert_eq!(created.fallback_agent_id.as_deref(), Some("8e1acf31"));
+        assert_eq!(created.fallback_model_value.as_deref(), Some("gpt-5.3-codex"));
+
+        let detail = fx.service.get_detail(&created.id, None).await.unwrap();
+        assert!(detail.subagent_callable);
+        assert_eq!(detail.fallback_agent_id.as_deref(), Some("8e1acf31"));
+        assert_eq!(detail.fallback_model_value.as_deref(), Some("gpt-5.3-codex"));
+
+        // Clear fallback fields using empty strings while toggling subagent_callable off.
+        let updated = fx
+            .service
+            .update(
+                &created.id,
+                UpdateAssistantRequest {
+                    subagent_callable: Some(false),
+                    fallback_agent_id: Some(String::new()),
+                    fallback_model_value: Some("   ".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!updated.subagent_callable);
+        assert_eq!(updated.fallback_agent_id, None);
+        assert_eq!(updated.fallback_model_value, None);
+    }
+
     fn req_default() -> CreateAssistantRequest {
         CreateAssistantRequest {
             id: None,
@@ -6947,6 +7123,9 @@ mod tests {
             recommended_prompts: None,
             recommended_prompts_i18n: None,
             defaults: None,
+            subagent_callable: None,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         }
     }
 }

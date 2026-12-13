@@ -87,6 +87,12 @@ pub struct AssistantResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_block_reason: Option<String>,
     pub deletable: bool,
+    #[serde(default)]
+    pub subagent_callable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +233,12 @@ pub struct AssistantDetailResponse {
     pub defaults: AssistantDefaultsResponse,
     pub capabilities: AssistantCapabilitiesResponse,
     pub preferences: AssistantPreferencesResponse,
+    #[serde(default)]
+    pub subagent_callable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model_value: Option<String>,
 }
 
 pub fn assistant_avatar_response_value(
@@ -323,6 +335,12 @@ pub struct CreateAssistantRequest {
     pub recommended_prompts_i18n: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     pub defaults: Option<AssistantDefaultsRequest>,
+    #[serde(default)]
+    pub subagent_callable: Option<bool>,
+    #[serde(default)]
+    pub fallback_agent_id: Option<String>,
+    #[serde(default)]
+    pub fallback_model_value: Option<String>,
 }
 
 /// `PUT /api/assistants/{id}`. All fields optional; partial update semantics.
@@ -358,6 +376,12 @@ pub struct UpdateAssistantRequest {
     pub recommended_prompts_i18n: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     pub defaults: Option<AssistantDefaultsRequest>,
+    #[serde(default)]
+    pub subagent_callable: Option<bool>,
+    #[serde(default)]
+    pub fallback_agent_id: Option<String>,
+    #[serde(default)]
+    pub fallback_model_value: Option<String>,
 }
 
 /// `PATCH /api/assistants/{id}/state`. Upserts `assistant_overrides`.

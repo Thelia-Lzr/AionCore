@@ -68,6 +68,9 @@ pub struct AssistantDefinitionRow {
     pub default_disabled_builtin_skill_ids: String,
     pub default_mcps_mode: String,
     pub default_mcp_ids: String,
+    pub subagent_callable: bool,
+    pub fallback_agent_id: Option<String>,
+    pub fallback_model_value: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
     pub deleted_at: Option<TimestampMs>,
@@ -178,6 +181,9 @@ pub struct UpsertAssistantDefinitionParams<'a> {
     pub default_disabled_builtin_skill_ids: &'a str,
     pub default_mcps_mode: &'a str,
     pub default_mcp_ids: &'a str,
+    pub subagent_callable: bool,
+    pub fallback_agent_id: Option<&'a str>,
+    pub fallback_model_value: Option<&'a str>,
 }
 
 /// Insert-or-update parameters for `assistant_overlays`.

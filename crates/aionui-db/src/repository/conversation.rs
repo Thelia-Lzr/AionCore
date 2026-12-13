@@ -30,6 +30,11 @@ pub trait IConversationRepository: Send + Sync {
     /// Partially updates a conversation. Returns `DbError::NotFound` if ID is missing for the user.
     async fn update(&self, user_id: &str, id: &str, updates: &ConversationRowUpdate) -> Result<(), DbError>;
 
+    /// Updates the conversation agent type (used when switching to a configured fallback agent).
+    async fn update_type(&self, _user_id: &str, _id: &str, _conv_type: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+
     /// Deletes a conversation (messages cascade via FK).
     /// Returns `DbError::NotFound` if ID is missing for the user.
     async fn delete(&self, user_id: &str, id: &str) -> Result<(), DbError>;

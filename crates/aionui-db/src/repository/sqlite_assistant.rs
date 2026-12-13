@@ -307,8 +307,9 @@ impl SqliteAssistantDefinitionRepository {
                 default_thought_level_mode, default_thought_level_value,
                 default_skills_mode, default_skill_ids, custom_skill_names, default_disabled_builtin_skill_ids,
                 default_mcps_mode, default_mcp_ids,
+                subagent_callable, fallback_agent_id, fallback_model_value,
                 created_at, updated_at, deleted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(id) DO UPDATE SET
                 assistant_id = excluded.assistant_id,
                 source = excluded.source,
@@ -337,6 +338,9 @@ impl SqliteAssistantDefinitionRepository {
                 default_disabled_builtin_skill_ids = excluded.default_disabled_builtin_skill_ids,
                 default_mcps_mode = excluded.default_mcps_mode,
                 default_mcp_ids = excluded.default_mcp_ids,
+                subagent_callable = excluded.subagent_callable,
+                fallback_agent_id = excluded.fallback_agent_id,
+                fallback_model_value = excluded.fallback_model_value,
                 updated_at = excluded.updated_at,
                 deleted_at = NULL
              WHERE assistant_definitions.user_id IS excluded.user_id",
@@ -370,6 +374,9 @@ impl SqliteAssistantDefinitionRepository {
         .bind(params.default_disabled_builtin_skill_ids)
         .bind(params.default_mcps_mode)
         .bind(params.default_mcp_ids)
+        .bind(params.subagent_callable)
+        .bind(params.fallback_agent_id)
+        .bind(params.fallback_model_value)
         .bind(now)
         .bind(now)
         .execute(&self.pool)
@@ -1115,6 +1122,9 @@ mod tests {
             default_disabled_builtin_skill_ids: r#"["todo-tracker"]"#,
             default_mcps_mode: "auto",
             default_mcp_ids: "[]",
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         }
     }
 

@@ -63,6 +63,10 @@ pub struct AssistantConversationOverridesRequest {
     pub disabled_builtin_skill_ids: Option<Vec<String>>,
     #[serde(default)]
     pub mcp_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub fallback_agent_id: Option<String>,
+    #[serde(default)]
+    pub fallback_model_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

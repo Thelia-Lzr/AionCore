@@ -412,6 +412,21 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(())
     }
 
+    async fn update_type(&self, user_id: &str, id: &str, conv_type: &str) -> Result<(), DbError> {
+        let result = sqlx::query("UPDATE conversations SET type = ? WHERE user_id = ? AND id = ?")
+            .bind(conv_type)
+            .bind(user_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("Conversation '{id}' not found")));
+        }
+
+        Ok(())
+    }
+
     async fn delete(&self, user_id: &str, id: &str) -> Result<(), DbError> {
         let result = sqlx::query("DELETE FROM conversations WHERE user_id = ? AND id = ?")
             .bind(user_id)

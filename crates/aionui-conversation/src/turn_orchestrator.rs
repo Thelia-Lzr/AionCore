@@ -473,6 +473,7 @@ impl ConversationTurnOrchestrator {
             inject_skills: input.inject_skills,
         };
         let mut replayed = false;
+        let mut fallback_attempted = false;
         let superseding_tips = SupersedingTipTotals::default();
         let mut replay_started_at = None;
         let mut final_error_message;
@@ -501,6 +502,18 @@ impl ConversationTurnOrchestrator {
             {
                 Ok(result) => result,
                 Err(result) => {
+                    if result.status == ConversationTurnStatus::Failed
+                        && !fallback_attempted
+                        && let Ok(Some((_, fallback_opts))) = self
+                            .service
+                            .activate_conversation_fallback(&input.user_id, &conv_id, &self.task_manager)
+                            .await
+                    {
+                        fallback_attempted = true;
+                        replayed = false;
+                        input.build_options = fallback_opts;
+                        continue;
+                    }
                     final_error_message = result.error_message;
                     break result.status == ConversationTurnStatus::Failed;
                 }
@@ -612,6 +625,18 @@ impl ConversationTurnOrchestrator {
                                 )
                                 .await;
                         }
+                    }
+                    if !fallback_attempted
+                        && !attempt_result.summary.saw_visible_output
+                        && let Ok(Some((_, fallback_opts))) = self
+                            .service
+                            .activate_conversation_fallback(&input.user_id, &conv_id, &self.task_manager)
+                            .await
+                    {
+                        fallback_attempted = true;
+                        replayed = false;
+                        input.build_options = fallback_opts;
+                        continue;
                     }
                     break true;
                 }

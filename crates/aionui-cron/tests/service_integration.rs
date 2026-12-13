@@ -1206,6 +1206,9 @@ async fn seed_assistant_definition(
             default_disabled_builtin_skill_ids: "[]",
             default_mcps_mode: "auto",
             default_mcp_ids: "[]",
+            subagent_callable: false,
+            fallback_agent_id: None,
+            fallback_model_value: None,
         },
     )
     .await

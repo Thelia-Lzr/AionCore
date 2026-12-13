@@ -85,6 +85,10 @@ pub(crate) struct AssistantConversationOverrides {
     disabled_builtin_skill_ids: Option<Vec<String>>,
     #[serde(default)]
     mcp_ids: Option<Vec<String>>,
+    #[serde(default)]
+    fallback_agent_id: Option<String>,
+    #[serde(default)]
+    fallback_model_value: Option<String>,
 }
 
 impl From<AssistantConversationOverridesRequest> for AssistantConversationOverrides {
@@ -96,6 +100,8 @@ impl From<AssistantConversationOverridesRequest> for AssistantConversationOverri
             skill_ids: value.skill_ids,
             disabled_builtin_skill_ids: value.disabled_builtin_skill_ids,
             mcp_ids: value.mcp_ids,
+            fallback_agent_id: value.fallback_agent_id,
+            fallback_model_value: value.fallback_model_value,
         }
     }
 }
@@ -114,6 +120,10 @@ pub(crate) struct AssistantSnapshotResolvedDefaults {
     disabled_builtin_skill_ids: Vec<String>,
     #[serde(default)]
     mcp_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) fallback_agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) fallback_model_value: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -1225,6 +1235,18 @@ impl ConversationService {
                     serde_json::Value::String(thought_level.clone()),
                 );
             }
+            if let Some(fallback_agent_id) = snapshot.resolved_defaults.fallback_agent_id.as_ref() {
+                obj.insert(
+                    "fallback_agent_id".to_owned(),
+                    serde_json::Value::String(fallback_agent_id.clone()),
+                );
+            }
+            if let Some(fallback_model_value) = snapshot.resolved_defaults.fallback_model_value.as_ref() {
+                obj.insert(
+                    "fallback_model_value".to_owned(),
+                    serde_json::Value::String(fallback_model_value.clone()),
+                );
+            }
             if !snapshot.rules.content.trim().is_empty() {
                 match effective_type {
                     // Antigravity joins ACP here: both carry rules through the
@@ -1747,6 +1769,34 @@ impl ConversationService {
                     _ => None,
                 });
 
+        let fallback_agent_id = overrides
+            .fallback_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                definition
+                    .fallback_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let fallback_model_value = overrides
+            .fallback_model_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                definition
+                    .fallback_model_value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            });
         let rules_content = if let Some(dispatcher) = self.assistant_dispatcher() {
             dispatcher
                 .read_rule(user_id, assistant_id, locale)
@@ -1804,6 +1854,8 @@ impl ConversationService {
                 skill_ids,
                 disabled_builtin_skill_ids,
                 mcp_ids,
+                fallback_agent_id,
+                fallback_model_value,
             },
             created_at: now_ms(),
         }))
@@ -3999,32 +4051,45 @@ impl ConversationService {
             ));
         }
 
-        // Build task options from conversation row
-        let mut build_opts = match self.build_task_options(&row).await {
+        // Build task options from conversation row (with automatic fallback if primary agent build fails)
+        let mut active_row = row;
+        let mut build_opts = match self.build_task_options(&active_row).await {
             Ok(opts) => opts,
             Err(err) => {
-                error!(
-                    error_code = err.error_code(),
-                    error = %ErrorChain(&err),
-                    "Failed to build task options for message send"
-                );
-                let top_level_code = err.error_code();
-                let send_error = AgentSendError::from_agent_error(err.to_agent_error());
-                self.persist_and_broadcast_send_failure_tip(
-                    user_id,
-                    conversation_id,
-                    &turn_id,
-                    &send_error,
-                    Some(top_level_code),
-                )
-                .await;
-                let mut turn_claim = turn_claim;
-                let was_deleting = turn_claim.release();
-                self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
-                    .await;
-                return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
+                match self
+                    .activate_conversation_fallback(user_id, conversation_id, task_manager)
+                    .await
+                {
+                    Ok(Some((fallback_row, fallback_opts))) => {
+                        active_row = fallback_row;
+                        fallback_opts
+                    }
+                    _ => {
+                        error!(
+                            error_code = err.error_code(),
+                            error = %ErrorChain(&err),
+                            "Failed to build task options for message send"
+                        );
+                        let top_level_code = err.error_code();
+                        let send_error = AgentSendError::from_agent_error(err.to_agent_error());
+                        self.persist_and_broadcast_send_failure_tip(
+                            user_id,
+                            conversation_id,
+                            &turn_id,
+                            &send_error,
+                            Some(top_level_code),
+                        )
+                        .await;
+                        let mut turn_claim = turn_claim;
+                        let was_deleting = turn_claim.release();
+                        self.complete_released_turn(user_id, conversation_id, &turn_id, was_deleting)
+                            .await;
+                        return Ok(self.send_message_response(conversation_id, user_msg_id, turn_id).await);
+                    }
+                }
             }
         };
+        let row = active_row;
         self.apply_conversation_runtime_context(&mut build_opts, user_id, conversation_id);
         self.ensure_session_skill_view(&build_opts.context).await;
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
@@ -4811,6 +4876,168 @@ impl ConversationService {
         SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
             .build_options(row, seed)
             .await
+    }
+
+    /// Switch a conversation to its configured fallback agent + model when the
+    /// primary agent fails before producing output.
+    pub(crate) async fn activate_conversation_fallback(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+    ) -> Result<Option<(ConversationRow, BuildTaskOptions)>, ConversationError> {
+        let Some(row) = self.conversation_repo.get(user_id, conversation_id).await? else {
+            return Ok(None);
+        };
+        let mut extra: serde_json::Value =
+            serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(obj) = extra.as_object_mut() else {
+            return Ok(None);
+        };
+        if obj
+            .get("fallback_activated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let Some(fallback_agent_id) = obj
+            .get("fallback_agent_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+        let fallback_model = obj
+            .get("fallback_model_value")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        let Some(binding) = self
+            .resolve_assistant_agent_binding(user_id, &fallback_agent_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let fallback_type = parse_agent_type_from_metadata(&binding.agent_type)?;
+        let runtime_label = if !binding.runtime_backend.is_empty() {
+            binding.runtime_backend.clone()
+        } else {
+            fallback_agent_id.clone()
+        };
+
+        if !binding.runtime_backend.is_empty() {
+            obj.insert(
+                "backend".to_owned(),
+                serde_json::Value::String(binding.runtime_backend.clone()),
+            );
+        }
+        obj.insert(
+            "agent_id".to_owned(),
+            serde_json::Value::String(binding.agent_id.clone()),
+        );
+        if !binding.agent_source.is_empty() {
+            obj.insert(
+                "agent_source".to_owned(),
+                serde_json::Value::String(binding.agent_source.clone()),
+            );
+        }
+        if let Some(model_id) = fallback_model.as_ref() {
+            obj.insert(
+                "current_model_id".to_owned(),
+                serde_json::Value::String(model_id.clone()),
+            );
+        } else {
+            obj.remove("current_model_id");
+        }
+        obj.insert("fallback_activated".to_owned(), serde_json::Value::Bool(true));
+
+        match fallback_type {
+            AgentType::Acp | AgentType::Antigravity => {
+                if !obj.contains_key("preset_context")
+                    && let Some(rules) = obj.remove("preset_rules")
+                {
+                    obj.insert("preset_context".to_owned(), rules);
+                }
+            }
+            AgentType::Aionrs => {
+                if !obj.contains_key("preset_rules")
+                    && let Some(rules) = obj.remove("preset_context")
+                {
+                    obj.insert("preset_rules".to_owned(), rules);
+                }
+            }
+            _ => {}
+        }
+
+        let _ = task_manager.kill(conversation_id, None);
+        let _ = self.acp_session_repo.delete_for_user(user_id, conversation_id).await;
+
+        self.conversation_repo
+            .update_type(user_id, conversation_id, fallback_type.serde_name())
+            .await?;
+        let serialized_extra = serde_json::to_string(&extra)
+            .map_err(|e| ConversationError::internal(format!("Failed to serialize fallback extra: {e}")))?;
+        self.conversation_repo
+            .update(
+                user_id,
+                conversation_id,
+                &ConversationRowUpdate {
+                    extra: Some(serialized_extra),
+                    updated_at: Some(now_ms()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        if matches!(fallback_type, AgentType::Acp | AgentType::Antigravity) {
+            self.create_acp_session_row(user_id, conversation_id, &extra, None)
+                .await?;
+        }
+
+        let updated_row = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| ConversationError::NotFound {
+                id: conversation_id.to_owned(),
+            })?;
+        let mut build_opts = self.build_task_options(&updated_row).await?;
+        self.apply_conversation_runtime_context(&mut build_opts, user_id, conversation_id);
+        self.ensure_session_skill_view(&build_opts.context).await;
+
+        let tip_message = match fallback_model.as_deref() {
+            Some(model_id) => format!("Primary agent failed, switched to fallback: {runtime_label} ({model_id})"),
+            None => format!("Primary agent failed, switched to fallback: {runtime_label}"),
+        };
+        let tip_row = MessageRow {
+            id: Self::mint_msg_id(),
+            conversation_id: conversation_id.to_owned(),
+            msg_id: None,
+            r#type: "tips".into(),
+            content: serde_json::json!({
+                "content": tip_message,
+                "type": "warning",
+            })
+            .to_string(),
+            position: Some("center".into()),
+            status: Some("finish".into()),
+            hidden: false,
+            created_at: now_ms(),
+            backend_turn_id: None,
+        };
+        let _ = self.insert_raw_message(user_id, &tip_row).await;
+        let conv_source = updated_row
+            .source
+            .as_deref()
+            .and_then(|s| serde_json::from_value::<aionui_common::ConversationSource>(serde_json::Value::String(s.to_owned())).ok());
+        self.broadcast_list_changed(user_id, conversation_id, "updated", conv_source.as_ref());
+
+        Ok(Some((updated_row, build_opts)))
     }
 
     pub async fn build_task_options_for_runtime(
